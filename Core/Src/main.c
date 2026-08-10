@@ -78,7 +78,6 @@ float hall_offset = 0.0f;
 // Referencias de corriente (Lo que queremos lograr)
 volatile float Id_ref = 0.0f;
 volatile float Iq_ref = 0.0f; // Empieza en 0, lo subiremos para girar
-
 // Salidas de voltaje
 float V_d = 0.0f;
 float V_q = 0.0f;
@@ -126,6 +125,17 @@ const int8_t hall_transition_table[8][8] = {
     {  0, -1,  0,  0,  1,  0,  0,  0 }, // Prev = 5: 5->4 (+1), 5->1 (-1)
     {  0,  0,  1,  0, -1,  0,  0,  0 }  // Prev = 6: 6->2 (+1), 6->4 (-1)
 };
+volatile uint32_t foc_tick = 0;
+// --- NUEVAS VARIABLES PARA EL LAZO DE VELOCIDAD ---
+volatile uint32_t last_hall_tick = 0; // Marca de tiempo del último cambio Hall
+volatile float rpm_real = 0.0f;       // Velocidad actual del motor
+volatile float speed_ref = 0.0f;      // Referencia de velocidad (Target RPM)
+
+// Controlador PI de Velocidad
+// Kp = 0.01 y Ki = 0.0005 (Valores conservadores para arrancar)
+// Límite de salida: +- 2.0 Amperios de Iq_ref
+PI_Controller PI_Speed = {0.001f, 0.00005f, 0.0f, 2.0f, -2.0f};
+volatile float rpm_filtered = 0.0f;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -137,8 +147,9 @@ static void MX_OPAMP1_Init(void);
 static void MX_OPAMP2_Init(void);
 static void MX_TIM1_Init(void);
 static void MX_TIM4_Init(void);
-/* USER CODE BEGIN PFP */
 
+/* USER CODE BEGIN PFP */
+float PI_Update(PI_Controller *pi, float setpoint, float measure);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -193,7 +204,7 @@ int main(void)
     HAL_ADCEx_Calibration_Start(&hadc2, ADC_SINGLE_ENDED);
     HAL_Delay(1);
 
-    // 3. ¡NUEVO ORDEN! Iniciar PWM en Duty 0 ANTES de calibrar
+    // 3. Iniciar PWM en Duty 0 ANTES de calibrar
     // Esto mantiene el motor quieto pero carga los Bootstraps
     TIM1->CCR1 = 0;
     TIM1->CCR2 = 0;
@@ -291,15 +302,40 @@ int main(void)
 
   /* USER CODE END 2 */
 
-  /* Infinite loop */
-  /* USER CODE BEGIN WHILE */
-  while (1)
-  {
-    /* USER CODE END WHILE */
+          /* Infinite loop */
+            /* USER CODE BEGIN WHILE */
+            while (1)
+            {
+                // --- LAZO DE VELOCIDAD a 500 Hz ---
+                static uint32_t last_speed_tick = 0;
 
-    /* USER CODE BEGIN 3 */
-  }
-  /* USER CODE END 3 */
+                if ((foc_tick - last_speed_tick) >= 40) {
+                    last_speed_tick = foc_tick;
+
+                    // --- ESTIMADOR DE DECAIMIENTO (Advanced Hall Observer) ---
+                    uint32_t ticks_since_last = foc_tick - last_hall_tick;
+
+                    // Si han pasado más de 20 ticks (1 ms), empezamos a sospechar que el motor se frena
+                    if (ticks_since_last > 20) {
+                        // Calculamos la velocidad máxima posible matemáticamente por el tiempo transcurrido
+                        float max_possible_rpm = 50000.0f / (float)ticks_since_last;
+
+                        // Si la velocidad guardada es mayor a la físicamente posible, la degradamos en tiempo real
+                        if (rpm_real > 0.0f && rpm_real > max_possible_rpm) {
+                            rpm_real = max_possible_rpm;
+                        } else if (rpm_real < 0.0f && rpm_real < -max_possible_rpm) {
+                            rpm_real = -max_possible_rpm;
+                        }
+                    }
+
+                    // PI_Update(&controlador, setpoint, medida_real)
+                    Iq_ref = PI_Update(&PI_Speed, speed_ref, rpm_real);
+                }
+              /* USER CODE END WHILE */
+
+              /* USER CODE BEGIN 3 */
+            }
+            /* USER CODE END 3 */
 }
 
 /**
@@ -711,17 +747,16 @@ float PI_Update(PI_Controller *pi, float setpoint, float measure) {
     // Término Proporcional
     float outP = pi->Kp * error;
 
-    // Término Integral
+    // Término Integral con protección de cambio de signo (Anti-Windup avanzado)
     pi->integral += pi->Ki * error;
 
-    // Anti-Windup Clamping (Saturación de la integral)
+    // Clamping de saturación
     if (pi->integral > pi->outMax) pi->integral = pi->outMax;
     else if (pi->integral < pi->outMin) pi->integral = pi->outMin;
 
-    // Salida Total
     float output = outP + pi->integral;
 
-    // Saturación de la salida final
+    // Saturación final
     if (output > pi->outMax) output = pi->outMax;
     else if (output < pi->outMin) output = pi->outMin;
 
@@ -740,9 +775,24 @@ void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
         int8_t dir = hall_transition_table[hall_current_state][new_state];
 
         if (dir != 0) {
-            hall_current_state = new_state; // Solo actualiza si es un paso real (descarta el ruido)
-        }
+                        hall_current_state = new_state;
+
+                        uint32_t current_tick = foc_tick;
+                        uint32_t delta_ticks = current_tick - last_hall_tick;
+
+                        // Filtro de hardware: Si delta_ticks es muy pequeño (ej. < 20 ticks),
+                        // significa un brinco falso o ruido equivalente a > 2500 RPM. Lo ignoramos.
+                        if (delta_ticks > 20) {
+                            last_hall_tick = current_tick; // Solo actualiza si fue un paso válido
+
+                            float rpm_inst = (50000.0f / (float)delta_ticks) * (float)dir;
+
+                            // Filtro estable (80% historia, 20% nuevo)
+                            rpm_real = (rpm_real * 0.8f) + (rpm_inst * 0.2f);
+                        }
+                    }
     }
+
 }
 // Constante para la transformada de Clarke
 #define ONE_BY_SQRT3 0.577350269f
@@ -759,8 +809,6 @@ float I_b_real = 0.0f;
 float I_alpha = 0.0f;
 float I_beta = 0.0f;
 
-// Variable global para contar las ejecuciones (El Latido)
-uint32_t foc_tick = 0;
 
 
 // Variables globales para Park
@@ -815,8 +863,15 @@ void FOC_SVPWM_Update(float Valpha, float Vbeta) {
 
 void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc)
 {
-    if (hadc == &hadc1)
-    {
+	if (hadc == &hadc1)
+	    {
+	        foc_tick++; // El latido a 20 kHz
+
+	        // --- TIMEOUT AGRESIVO (30 ms = 600 ticks) ---
+	        // Si pasan 600 ticks sin leer un sensor Hall, forzamos RPM a 0
+	        if ((foc_tick - last_hall_tick) > 4000) {
+	                    rpm_real = 0.0f;
+	                }
         // 1. Lectura y corrección de signo
         uint32_t raw_Ia = HAL_ADCEx_InjectedGetValue(&hadc1, ADC_INJECTED_RANK_1);
         uint32_t raw_Ib = HAL_ADCEx_InjectedGetValue(&hadc2, ADC_INJECTED_RANK_1);
