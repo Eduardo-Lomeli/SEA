@@ -1,0 +1,18 @@
+# STM32CubeIDE
+Debug/
+Release/
+*.launch
+.settings/
+.mxproject
+
+# Compilados
+*.o
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+
+# IDE
+.project
+.cproject.bak
