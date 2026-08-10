@@ -18,7 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
-
+#include "math.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 
@@ -40,102 +40,110 @@
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+ADC_HandleTypeDef hadc1;
+ADC_HandleTypeDef hadc2;
+
+OPAMP_HandleTypeDef hopamp1;
+OPAMP_HandleTypeDef hopamp2;
+
 TIM_HandleTypeDef htim1;
-TIM_HandleTypeDef htim2;
+TIM_HandleTypeDef htim4;
 
 /* USER CODE BEGIN PV */
+uint32_t offset_Ia = 0;
+uint32_t offset_Ib = 0;
+/* USER CODE BEGIN PV */
+// Límite de modulación y voltajes
+#define V_BUS 24.0f
+#define MAX_MODULATION 0.95f // 95% para dejar margen al Bootstrap
+#define PWM_PERIOD 4250.0f
+
+// Estructura del Controlador PI
+typedef struct {
+    float Kp;
+    float Ki;
+    float integral;
+    float outMax;
+    float outMin;
+} PI_Controller;
+
+// Instancias de los controladores para el Eje D (Flujo) y Eje Q (Torque)
+// Subimos el límite a 45% (o hasta 0.85f si quieres que use casi todo el voltaje de la fuente)
+PI_Controller PI_Id = {0.073f, 0.008f, 0.0f, 0.45f, -0.45f};
+PI_Controller PI_Iq = {0.073f, 0.008f, 0.0f, 0.45f, -0.45f};
+
+// NUEVA VARIABLE: Para guardar el desfase físico de tu motor
+float hall_offset = 0.0f;
+
+// Referencias de corriente (Lo que queremos lograr)
+volatile float Id_ref = 0.0f;
+volatile float Iq_ref = 0.0f; // Empieza en 0, lo subiremos para girar
+
+// Salidas de voltaje
+float V_d = 0.0f;
+float V_q = 0.0f;
+float V_alpha = 0.0f;
+float V_beta = 0.0f;
+float V_a = 0.0f, V_b = 0.0f, V_c = 0.0f;
+#ifndef M_PI
+#define M_PI 3.14159265358979323846f
+#endif
+
+#define SIXTH_TAU (M_PI / 3.0f) // 60 grados en radianes (PI / 3)
+
+// Estado actual y previo de los Sensores Hall (PB6-PB7-PB8)
+volatile uint8_t hall_current_state = 0;
+volatile uint8_t hall_previous_state = 0;
+volatile int8_t motor_direction = 1; // +1 = Sentido Horario, -1 = Antihorario
+
+// Variables para la interpolación de posición angular
+volatile float hall_base_angle = 0.0f;       // Ángulo base del sector actual
+volatile uint32_t hall_sector_ticks = 100;    // Cantidad de ciclos a 10kHz en el último sector de 60°
+volatile uint32_t foc_sub_ticks = 0;          // Contador de ciclos a 10kHz transcurridos en el sector actual
+volatile float theta_e = 0.0f;                // Ángulo eléctrico continuo interpolado (0 a 2*PI)
+
+
+const float hall_angle_lut[8] = {
+    0.0f,               // 0: Inválido
+    SIXTH_TAU * 0.0f,   // 1: Estado 1 -> 0°
+    SIXTH_TAU * 4.0f,   // 2: Estado 2 -> 240°
+    SIXTH_TAU * 5.0f,   // 3: Estado 3 -> 300°
+    SIXTH_TAU * 2.0f,   // 4: Estado 4 -> 120°
+    SIXTH_TAU * 1.0f,   // 5: Estado 5 -> 60°
+    SIXTH_TAU * 3.0f,   // 6: Estado 6 -> 180°
+    0.0f                // 7: Inválido
+};
+// 2. Nueva Matriz de Transición de Estados Estricta adaptada a tu secuencia y dirección
+// [estado_previo][estado_nuevo] -> Invertimos los signos para alinear el sentido correcto
+// [estado_previo][estado_nuevo] adaptado a: 1 -> 5 -> 4 -> 6 -> 2 -> 3
+const int8_t hall_transition_table[8][8] = {
+    // 0   1   2   3   4   5   6   7  (Nuevo Estado)
+    {  0,  0,  0,  0,  0,  0,  0,  0 }, // Prev = 0
+    {  0,  0,  0, -1,  0,  1,  0,  0 }, // Prev = 1: 1->5 (+1), 1->3 (-1)
+    {  0,  0,  0,  1,  0,  0, -1,  0 }, // Prev = 2: 2->3 (+1), 2->6 (-1)
+    {  0,  1, -1,  0,  0,  0,  0,  0 }, // Prev = 3: 3->1 (+1), 3->2 (-1)
+    {  0,  0,  0,  0,  0, -1,  1,  0 }, // Prev = 4: 4->6 (+1), 4->5 (-1)
+    {  0, -1,  0,  0,  1,  0,  0,  0 }, // Prev = 5: 5->4 (+1), 5->1 (-1)
+    {  0,  0,  1,  0, -1,  0,  0,  0 }  // Prev = 6: 6->2 (+1), 6->4 (-1)
+};
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_ADC1_Init(void);
+static void MX_ADC2_Init(void);
+static void MX_OPAMP1_Init(void);
+static void MX_OPAMP2_Init(void);
 static void MX_TIM1_Init(void);
-static void MX_TIM2_Init(void);
+static void MX_TIM4_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-volatile uint8_t estado_hall = 0;
-volatile uint32_t contador_cambios = 0; // Para comprobar que la interrupción funciona
-volatile int8_t direccion = 0;           // 1 para CW, -1 para CCW
-volatile uint8_t estado_anterior = 0;
-volatile int32_t posicion_absoluta = 0;  // Este sí sumará y restará
-volatile uint32_t tiempo_anterior = 0;
-volatile uint32_t delta_t = 0;
-volatile uint32_t rpm = 0;
-volatile uint32_t ultimo_tick = 0; // Guardará el milisegundo exacto del último movimiento
 
-// Función que lee los pines PA8, PA2 y PB3
-uint8_t Leer_Estado_Hall(void) {
-    uint8_t estado = 0;
-
-    // Sensor Hall A -> CH1 -> Pin PA0 (Bit 0)
-    if (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_0) == GPIO_PIN_SET) {
-        estado |= (1 << 0);
-    }
-    // Sensor Hall B -> CH2 -> Pin PB3 (Bit 1)  <-- CORREGIDO
-    if (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_3) == GPIO_PIN_SET) {
-        estado |= (1 << 1);
-    }
-    // Sensor Hall C -> CH3 -> Pin PA2 (Bit 2)  <-- CORREGIDO
-    if (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_2) == GPIO_PIN_SET) {
-        estado |= (1 << 2);
-    }
-
-    return estado;
-}
-
-volatile uint16_t pwm_duty = 10000; // Duty aprox 15-20%
-
-void Actualizar_Fases_BLDC(uint8_t estado, uint16_t duty) {
-
-    // OUTPUTS OFF
-    TIM1->CCER &= ~(TIM_CCER_CC1E | TIM_CCER_CC1NE |
-                    TIM_CCER_CC2E | TIM_CCER_CC2NE |
-                    TIM_CCER_CC3E | TIM_CCER_CC3NE);
-
-    // Duty Cycle 0 = 100%
-    //CH1 = Fase A, CH2 = Fase B, CH3 = Fase C
-    TIM1->CCR1 = 0;
-    TIM1->CCR2 = 0;
-    TIM1->CCR3 = 0;
-    switch(estado) {
-        case 5: // Fase A (PWM) - Fase B (GND) - Fase C (Flota)
-            TIM1->CCR1 = duty;
-            TIM1->CCER |= (TIM_CCER_CC1E | TIM_CCER_CC1NE | TIM_CCER_CC2E | TIM_CCER_CC2NE);
-            break;
-
-        case 1: // Fase A (PWM) - Fase C (GND) - Fase B (Flota)
-            TIM1->CCR1 = duty;
-            TIM1->CCER |= (TIM_CCER_CC1E | TIM_CCER_CC1NE | TIM_CCER_CC3E | TIM_CCER_CC3NE);
-            break;
-
-        case 3: // Fase B (PWM) - Fase C (GND) - Fase A (Flota)
-            TIM1->CCR2 = duty;
-            TIM1->CCER |= (TIM_CCER_CC2E | TIM_CCER_CC2NE | TIM_CCER_CC3E | TIM_CCER_CC3NE);
-            break;
-
-        case 2: // Fase B (PWM) - Fase A (GND) - Fase C (Flota)
-            TIM1->CCR2 = duty;
-            TIM1->CCER |= (TIM_CCER_CC2E | TIM_CCER_CC2NE | TIM_CCER_CC1E | TIM_CCER_CC1NE);
-            break;
-
-        case 6: // Fase C (PWM) - Fase A (GND) - Fase B (Flota)
-            TIM1->CCR3 = duty;
-            TIM1->CCER |= (TIM_CCER_CC3E | TIM_CCER_CC3NE | TIM_CCER_CC1E | TIM_CCER_CC1NE);
-            break;
-
-        case 4: // Fase C (PWM) - Fase B (GND) - Fase A (Flota)
-            TIM1->CCR3 = duty;
-            TIM1->CCER |= (TIM_CCER_CC3E | TIM_CCER_CC3NE | TIM_CCER_CC2E | TIM_CCER_CC2NE);
-            break;
-
-        default: // Estado de error (0 o 7)
-            break;
-    }
-}
 /* USER CODE END 0 */
 
 /**
@@ -146,6 +154,7 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
+
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -166,42 +175,129 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_ADC1_Init();
+  MX_ADC2_Init();
+  MX_OPAMP1_Init();
+  MX_OPAMP2_Init();
   MX_TIM1_Init();
-  MX_TIM2_Init();
+  MX_TIM4_Init();
   /* USER CODE BEGIN 2 */
-  // Iniciar la lectura de los sensores Hall
-    HAL_TIMEx_HallSensor_Start_IT(&htim2);
 
-    // Levantar los pines Enable de los Drivers (si aplica para tus ICs)
-    HAL_GPIO_WritePin(ENA_GPIO_Port, ENA_Pin, GPIO_PIN_SET);
-    HAL_GPIO_WritePin(GPIOC, ENB_Pin | ENC_Pin, GPIO_PIN_SET);
+    // 1. Iniciar los Amplificadores Operacionales (OPAMPs)
+    HAL_OPAMP_Start(&hopamp1);
+    HAL_OPAMP_Start(&hopamp2);
+    HAL_Delay(10); // Estabilización analógica
 
-    // Iniciar los contadores base del PWM (Aunque el CCER los encenderá después)
+    // 2. Calibración interna de los ADCs
+    HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED);
+    HAL_ADCEx_Calibration_Start(&hadc2, ADC_SINGLE_ENDED);
+    HAL_Delay(1);
+
+    // 3. ¡NUEVO ORDEN! Iniciar PWM en Duty 0 ANTES de calibrar
+    // Esto mantiene el motor quieto pero carga los Bootstraps
+    TIM1->CCR1 = 0;
+    TIM1->CCR2 = 0;
+    TIM1->CCR3 = 0;
+
     HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
     HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2);
     HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3);
+    HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_4);
+
+
     HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_1);
     HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_2);
     HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_3);
+    __HAL_TIM_MOE_ENABLE(&htim1);
+    // Iniciar la base de tiempo (Comienzan a salir los disparos CC4 a 10kHz)
+    HAL_TIM_Base_Start(&htim1);
 
-    // Dar un empujón inicial leyendo el estado actual para que arranque
-    estado_hall = Leer_Estado_Hall();
-    Actualizar_Fases_BLDC(estado_hall, pwm_duty);
+    // 4. Rutina de Calibración de Offsets de Corriente
+      uint32_t sum_Ia = 0;
+      uint32_t sum_Ib = 0;
+      const int num_samples = 1000;
+
+      // Limpiar cualquier bandera atascada antes de arrancar
+      __HAL_ADC_CLEAR_FLAG(&hadc1, ADC_FLAG_JEOC);
+      __HAL_ADC_CLEAR_FLAG(&hadc2, ADC_FLAG_JEOC);
+
+      // Armar los ADCs UNA SOLA VEZ (se quedarán escuchando al Timer)
+      HAL_ADCEx_InjectedStart(&hadc2);
+      HAL_ADCEx_InjectedStart(&hadc1);
+
+      for(int i = 0; i < num_samples; i++) {
+          // El microcontrolador se detiene aquí hasta que el Timer manda el pulso de 10kHz
+          while(__HAL_ADC_GET_FLAG(&hadc1, ADC_FLAG_JEOC) == RESET) {}
+
+          // Leer los valores reales
+          sum_Ia += HAL_ADCEx_InjectedGetValue(&hadc1, ADC_INJECTED_RANK_1);
+          sum_Ib += HAL_ADCEx_InjectedGetValue(&hadc2, ADC_INJECTED_RANK_1);
+
+          // Limpiar bandera obligatoriamente para la siguiente vuelta
+          __HAL_ADC_CLEAR_FLAG(&hadc1, ADC_FLAG_JEOC);
+          __HAL_ADC_CLEAR_FLAG(&hadc2, ADC_FLAG_JEOC);
+      }
+
+      // Promediar para obtener el offset exacto
+      offset_Ia = sum_Ia / num_samples;
+      offset_Ib = sum_Ib / num_samples;
+
+      // 2. Inyectamos corriente para bloquear el rotor en la Fase A (Vector de Voltaje a 0°)
+            // Usamos el 54% en la fase A y 46% en las demás (esto genera el voltaje continuo)
+            TIM1->CCR1 = (uint16_t)(PWM_PERIOD * 0.54f);
+            TIM1->CCR2 = (uint16_t)(PWM_PERIOD * 0.46f);
+            TIM1->CCR3 = (uint16_t)(PWM_PERIOD * 0.46f);
+
+            // Esperamos 2 segundos para que el rotor se bloquee físicamente de forma estable
+            HAL_Delay(2000);
+
+            // 3. ¡EL TRUCO! Leer el estado Hall físico para guardar el offset
+            uint8_t h1 = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_6);
+            uint8_t h2 = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_7);
+            uint8_t h3 = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_8);
+            uint8_t locked_state = (h1 << 2) | (h2 << 1) | h3;
+
+            if(locked_state > 0 && locked_state < 7) {
+                hall_offset = hall_angle_lut[locked_state];
+                hall_current_state = locked_state; // <-- ¡ESTO EVITA QUE NAZCA BLOQUEADO!
+            }
+
+            // Inicializamos las variables del FOC partiendo de este offset real
+            hall_base_angle = hall_offset;
+            foc_sub_ticks = 0;
+            theta_e = 0.0f;
+
+            // 4. Apagamos la inyección para liberar el motor (50% = 0V)
+            TIM1->CCR1 = (uint16_t)(PWM_PERIOD * 0.50f);
+            TIM1->CCR2 = (uint16_t)(PWM_PERIOD * 0.50f);
+            TIM1->CCR3 = (uint16_t)(PWM_PERIOD * 0.50f);
+
+            // Aseguramos que los PI empiezan en cero
+            PI_Id.integral = 0.0f;
+            PI_Iq.integral = 0.0f;
+            Id_ref = 0.0f;
+            Iq_ref = 0.0f;
+
+          // 5. Detener el ADC temporalmente para limpiar el estado del HAL
+          HAL_ADCEx_InjectedStop(&hadc1);
+          HAL_ADCEx_InjectedStop(&hadc2);
+
+          // 6. Iniciar la Interrupción del ADC Inyectado para el FOC
+          HAL_ADCEx_InjectedStart(&hadc2);
+          HAL_ADCEx_InjectedStart_IT(&hadc1); // AQUÍ ARRANCA EL LAZO CERRADO
+
+          // 7. Iniciar temporizador de Sensores Hall
+          HAL_TIMEx_HallSensor_Start_IT(&htim4);
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-	  if (HAL_GetTick() - ultimo_tick > 300) {
-	            rpm = 0;
-	            // Apaga el PWM por seguridad si el motor se detiene
-	            Actualizar_Fases_BLDC(0, 0);
-	        }
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-
   }
   /* USER CODE END 3 */
 }
@@ -222,11 +318,12 @@ void SystemClock_Config(void)
   /** Initializes the RCC Oscillators according to the specified parameters
   * in the RCC_OscInitTypeDef structure.
   */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
-  RCC_OscInitStruct.HSEState = RCC_HSE_ON;
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+  RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+  RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
-  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
-  RCC_OscInitStruct.PLL.PLLM = RCC_PLLM_DIV2;
+  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
+  RCC_OscInitStruct.PLL.PLLM = RCC_PLLM_DIV4;
   RCC_OscInitStruct.PLL.PLLN = 85;
   RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
   RCC_OscInitStruct.PLL.PLLQ = RCC_PLLQ_DIV2;
@@ -252,6 +349,211 @@ void SystemClock_Config(void)
 }
 
 /**
+  * @brief ADC1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_ADC1_Init(void)
+{
+
+  /* USER CODE BEGIN ADC1_Init 0 */
+
+  /* USER CODE END ADC1_Init 0 */
+
+  ADC_MultiModeTypeDef multimode = {0};
+  ADC_InjectionConfTypeDef sConfigInjected = {0};
+
+  /* USER CODE BEGIN ADC1_Init 1 */
+
+  /* USER CODE END ADC1_Init 1 */
+
+  /** Common config
+  */
+  hadc1.Instance = ADC1;
+  hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
+  hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+  hadc1.Init.GainCompensation = 0;
+  hadc1.Init.ScanConvMode = ADC_SCAN_DISABLE;
+  hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+  hadc1.Init.LowPowerAutoWait = DISABLE;
+  hadc1.Init.ContinuousConvMode = DISABLE;
+  hadc1.Init.NbrOfConversion = 1;
+  hadc1.Init.DiscontinuousConvMode = DISABLE;
+  hadc1.Init.DMAContinuousRequests = DISABLE;
+  hadc1.Init.Overrun = ADC_OVR_DATA_PRESERVED;
+  hadc1.Init.OversamplingMode = DISABLE;
+  if (HAL_ADC_Init(&hadc1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure the ADC multi-mode
+  */
+  multimode.Mode = ADC_DUALMODE_INJECSIMULT;
+  multimode.DMAAccessMode = ADC_DMAACCESSMODE_DISABLED;
+  multimode.TwoSamplingDelay = ADC_TWOSAMPLINGDELAY_1CYCLE;
+  if (HAL_ADCEx_MultiModeConfigChannel(&hadc1, &multimode) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure Injected Channel
+  */
+  sConfigInjected.InjectedChannel = ADC_CHANNEL_3;
+  sConfigInjected.InjectedRank = ADC_INJECTED_RANK_1;
+  sConfigInjected.InjectedSamplingTime = ADC_SAMPLETIME_2CYCLES_5;
+  sConfigInjected.InjectedSingleDiff = ADC_SINGLE_ENDED;
+  sConfigInjected.InjectedOffsetNumber = ADC_OFFSET_NONE;
+  sConfigInjected.InjectedOffset = 0;
+  sConfigInjected.InjectedNbrOfConversion = 1;
+  sConfigInjected.InjectedDiscontinuousConvMode = DISABLE;
+  sConfigInjected.AutoInjectedConv = DISABLE;
+  sConfigInjected.QueueInjectedContext = DISABLE;
+  sConfigInjected.ExternalTrigInjecConv = ADC_EXTERNALTRIGINJEC_T1_CC4;
+  sConfigInjected.ExternalTrigInjecConvEdge = ADC_EXTERNALTRIGINJECCONV_EDGE_FALLING;
+  sConfigInjected.InjecOversamplingMode = DISABLE;
+  if (HAL_ADCEx_InjectedConfigChannel(&hadc1, &sConfigInjected) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN ADC1_Init 2 */
+
+  /* USER CODE END ADC1_Init 2 */
+
+}
+
+/**
+  * @brief ADC2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_ADC2_Init(void)
+{
+
+  /* USER CODE BEGIN ADC2_Init 0 */
+
+  /* USER CODE END ADC2_Init 0 */
+
+  ADC_InjectionConfTypeDef sConfigInjected = {0};
+
+  /* USER CODE BEGIN ADC2_Init 1 */
+
+  /* USER CODE END ADC2_Init 1 */
+
+  /** Common config
+  */
+  hadc2.Instance = ADC2;
+  hadc2.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
+  hadc2.Init.Resolution = ADC_RESOLUTION_12B;
+  hadc2.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+  hadc2.Init.GainCompensation = 0;
+  hadc2.Init.ScanConvMode = ADC_SCAN_DISABLE;
+  hadc2.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+  hadc2.Init.LowPowerAutoWait = DISABLE;
+  hadc2.Init.ContinuousConvMode = DISABLE;
+  hadc2.Init.NbrOfConversion = 1;
+  hadc2.Init.DiscontinuousConvMode = DISABLE;
+  hadc2.Init.DMAContinuousRequests = DISABLE;
+  hadc2.Init.Overrun = ADC_OVR_DATA_PRESERVED;
+  hadc2.Init.OversamplingMode = DISABLE;
+  if (HAL_ADC_Init(&hadc2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure Injected Channel
+  */
+  sConfigInjected.InjectedChannel = ADC_CHANNEL_3;
+  sConfigInjected.InjectedRank = ADC_INJECTED_RANK_1;
+  sConfigInjected.InjectedSamplingTime = ADC_SAMPLETIME_2CYCLES_5;
+  sConfigInjected.InjectedSingleDiff = ADC_SINGLE_ENDED;
+  sConfigInjected.InjectedOffsetNumber = ADC_OFFSET_NONE;
+  sConfigInjected.InjectedOffset = 0;
+  sConfigInjected.InjectedNbrOfConversion = 1;
+  sConfigInjected.InjectedDiscontinuousConvMode = DISABLE;
+  sConfigInjected.AutoInjectedConv = DISABLE;
+  sConfigInjected.QueueInjectedContext = DISABLE;
+  sConfigInjected.InjecOversamplingMode = DISABLE;
+  if (HAL_ADCEx_InjectedConfigChannel(&hadc2, &sConfigInjected) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN ADC2_Init 2 */
+
+  /* USER CODE END ADC2_Init 2 */
+
+}
+
+/**
+  * @brief OPAMP1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_OPAMP1_Init(void)
+{
+
+  /* USER CODE BEGIN OPAMP1_Init 0 */
+
+  /* USER CODE END OPAMP1_Init 0 */
+
+  /* USER CODE BEGIN OPAMP1_Init 1 */
+
+  /* USER CODE END OPAMP1_Init 1 */
+  hopamp1.Instance = OPAMP1;
+  hopamp1.Init.PowerMode = OPAMP_POWERMODE_NORMALSPEED;
+  hopamp1.Init.Mode = OPAMP_PGA_MODE;
+  hopamp1.Init.NonInvertingInput = OPAMP_NONINVERTINGINPUT_IO0;
+  hopamp1.Init.InternalOutput = DISABLE;
+  hopamp1.Init.TimerControlledMuxmode = OPAMP_TIMERCONTROLLEDMUXMODE_DISABLE;
+  hopamp1.Init.PgaConnect = OPAMP_PGA_CONNECT_INVERTINGINPUT_IO0_BIAS;
+  hopamp1.Init.PgaGain = OPAMP_PGA_GAIN_16_OR_MINUS_15;
+  hopamp1.Init.UserTrimming = OPAMP_TRIMMING_FACTORY;
+  if (HAL_OPAMP_Init(&hopamp1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN OPAMP1_Init 2 */
+
+  /* USER CODE END OPAMP1_Init 2 */
+
+}
+
+/**
+  * @brief OPAMP2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_OPAMP2_Init(void)
+{
+
+  /* USER CODE BEGIN OPAMP2_Init 0 */
+
+  /* USER CODE END OPAMP2_Init 0 */
+
+  /* USER CODE BEGIN OPAMP2_Init 1 */
+
+  /* USER CODE END OPAMP2_Init 1 */
+  hopamp2.Instance = OPAMP2;
+  hopamp2.Init.PowerMode = OPAMP_POWERMODE_NORMALSPEED;
+  hopamp2.Init.Mode = OPAMP_PGA_MODE;
+  hopamp2.Init.NonInvertingInput = OPAMP_NONINVERTINGINPUT_IO0;
+  hopamp2.Init.InternalOutput = DISABLE;
+  hopamp2.Init.TimerControlledMuxmode = OPAMP_TIMERCONTROLLEDMUXMODE_DISABLE;
+  hopamp2.Init.PgaConnect = OPAMP_PGA_CONNECT_INVERTINGINPUT_IO0_BIAS;
+  hopamp2.Init.PgaGain = OPAMP_PGA_GAIN_16_OR_MINUS_15;
+  hopamp2.Init.UserTrimming = OPAMP_TRIMMING_FACTORY;
+  if (HAL_OPAMP_Init(&hopamp2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN OPAMP2_Init 2 */
+
+  /* USER CODE END OPAMP2_Init 2 */
+
+}
+
+/**
   * @brief TIM1 Initialization Function
   * @param None
   * @retval None
@@ -263,7 +565,6 @@ static void MX_TIM1_Init(void)
 
   /* USER CODE END TIM1_Init 0 */
 
-  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
   TIM_MasterConfigTypeDef sMasterConfig = {0};
   TIM_OC_InitTypeDef sConfigOC = {0};
   TIM_BreakDeadTimeConfigTypeDef sBreakDeadTimeConfig = {0};
@@ -273,20 +574,11 @@ static void MX_TIM1_Init(void)
   /* USER CODE END TIM1_Init 1 */
   htim1.Instance = TIM1;
   htim1.Init.Prescaler = 0;
-  htim1.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim1.Init.Period = 33999;
+  htim1.Init.CounterMode = TIM_COUNTERMODE_CENTERALIGNED1;
+  htim1.Init.Period = 4250;
   htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim1.Init.RepetitionCounter = 0;
   htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  if (HAL_TIM_Base_Init(&htim1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
-  if (HAL_TIM_ConfigClockSource(&htim1, &sClockSourceConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
   if (HAL_TIM_PWM_Init(&htim1) != HAL_OK)
   {
     Error_Handler();
@@ -317,6 +609,11 @@ static void MX_TIM1_Init(void)
   {
     Error_Handler();
   }
+  sConfigOC.Pulse = 4245;
+  if (HAL_TIM_PWM_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_4) != HAL_OK)
+  {
+    Error_Handler();
+  }
   sBreakDeadTimeConfig.OffStateRunMode = TIM_OSSR_DISABLE;
   sBreakDeadTimeConfig.OffStateIDLEMode = TIM_OSSI_DISABLE;
   sBreakDeadTimeConfig.LockLevel = TIM_LOCKLEVEL_OFF;
@@ -342,46 +639,46 @@ static void MX_TIM1_Init(void)
 }
 
 /**
-  * @brief TIM2 Initialization Function
+  * @brief TIM4 Initialization Function
   * @param None
   * @retval None
   */
-static void MX_TIM2_Init(void)
+static void MX_TIM4_Init(void)
 {
 
-  /* USER CODE BEGIN TIM2_Init 0 */
+  /* USER CODE BEGIN TIM4_Init 0 */
 
-  /* USER CODE END TIM2_Init 0 */
+  /* USER CODE END TIM4_Init 0 */
 
   TIM_HallSensor_InitTypeDef sConfig = {0};
   TIM_MasterConfigTypeDef sMasterConfig = {0};
 
-  /* USER CODE BEGIN TIM2_Init 1 */
+  /* USER CODE BEGIN TIM4_Init 1 */
 
-  /* USER CODE END TIM2_Init 1 */
-  htim2.Instance = TIM2;
-  htim2.Init.Prescaler = 0;
-  htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim2.Init.Period = 4294967295;
-  htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  /* USER CODE END TIM4_Init 1 */
+  htim4.Instance = TIM4;
+  htim4.Init.Prescaler = 0;
+  htim4.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim4.Init.Period = 65535;
+  htim4.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim4.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   sConfig.IC1Polarity = TIM_ICPOLARITY_RISING;
   sConfig.IC1Prescaler = TIM_ICPSC_DIV1;
   sConfig.IC1Filter = 8;
   sConfig.Commutation_Delay = 0;
-  if (HAL_TIMEx_HallSensor_Init(&htim2, &sConfig) != HAL_OK)
+  if (HAL_TIMEx_HallSensor_Init(&htim4, &sConfig) != HAL_OK)
   {
     Error_Handler();
   }
   sMasterConfig.MasterOutputTrigger = TIM_TRGO_OC2REF;
   sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
-  if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim4, &sMasterConfig) != HAL_OK)
   {
     Error_Handler();
   }
-  /* USER CODE BEGIN TIM2_Init 2 */
+  /* USER CODE BEGIN TIM4_Init 2 */
 
-  /* USER CODE END TIM2_Init 2 */
+  /* USER CODE END TIM4_Init 2 */
 
 }
 
@@ -392,36 +689,15 @@ static void MX_TIM2_Init(void)
   */
 static void MX_GPIO_Init(void)
 {
-  GPIO_InitTypeDef GPIO_InitStruct = {0};
   /* USER CODE BEGIN MX_GPIO_Init_1 */
 
   /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOC_CLK_ENABLE();
   __HAL_RCC_GPIOF_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
-  __HAL_RCC_GPIOC_CLK_ENABLE();
-
-  /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(ENA_GPIO_Port, ENA_Pin, GPIO_PIN_RESET);
-
-  /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOC, ENB_Pin|ENC_Pin, GPIO_PIN_RESET);
-
-  /*Configure GPIO pin : ENA_Pin */
-  GPIO_InitStruct.Pin = ENA_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(ENA_GPIO_Port, &GPIO_InitStruct);
-
-  /*Configure GPIO pins : ENB_Pin ENC_Pin */
-  GPIO_InitStruct.Pin = ENB_Pin|ENC_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
@@ -429,57 +705,161 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim) {
-    if (htim->Instance == TIM2 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_1) {
+float PI_Update(PI_Controller *pi, float setpoint, float measure) {
+    float error = setpoint - measure;
 
-        // En modo Hall Interface, el hardware resetea automáticamente el contador a 0.
-        // El valor capturado YA ES el delta_t directo entre flancos.
-        uint32_t delta_t_real = HAL_TIM_ReadCapturedValue(htim, TIM_CHANNEL_1);
+    // Término Proporcional
+    float outP = pi->Kp * error;
 
-        // Filtro de ruido: Menos de 12,000 ticks (~70 microsegundos) es físicamente imposible
-        // para la velocidad mecánica máxima de este motor. Es ruido eléctrico.
-        if (delta_t_real < 12000) {
-            return;
+    // Término Integral
+    pi->integral += pi->Ki * error;
+
+    // Anti-Windup Clamping (Saturación de la integral)
+    if (pi->integral > pi->outMax) pi->integral = pi->outMax;
+    else if (pi->integral < pi->outMin) pi->integral = pi->outMin;
+
+    // Salida Total
+    float output = outP + pi->integral;
+
+    // Saturación de la salida final
+    if (output > pi->outMax) output = pi->outMax;
+    else if (output < pi->outMin) output = pi->outMin;
+
+    return output;
+}
+// Callback de los Sensores Hall (TIM4)
+void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
+{
+    if (htim->Instance == TIM4)
+    {
+        uint8_t h1 = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_6);
+        uint8_t h2 = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_7);
+        uint8_t h3 = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_8);
+        uint8_t new_state = (h1 << 2) | (h2 << 1) | h3;
+
+        int8_t dir = hall_transition_table[hall_current_state][new_state];
+
+        if (dir != 0) {
+            hall_current_state = new_state; // Solo actualiza si es un paso real (descarta el ruido)
+        }
+    }
+}
+// Constante para la transformada de Clarke
+#define ONE_BY_SQRT3 0.577350269f
+
+// Función de Clarke
+void FOC_Clarke_Transform(float I_a, float I_b, float *I_alpha, float *I_beta) {
+    *I_alpha = I_a;
+    *I_beta  = ONE_BY_SQRT3 * (I_a + 2.0f * I_b);
+}
+
+// Variables globales para monitorear en el Debugger
+float I_a_real = 0.0f;
+float I_b_real = 0.0f;
+float I_alpha = 0.0f;
+float I_beta = 0.0f;
+
+// Variable global para contar las ejecuciones (El Latido)
+uint32_t foc_tick = 0;
+
+
+// Variables globales para Park
+float I_d = 0.0f;
+float I_q = 0.0f;
+
+// Función de Park
+void FOC_Park_Transform(float I_alpha, float I_beta, float theta, float *I_d, float *I_q) {
+    float cos_theta = cosf(theta);
+    float sin_theta = sinf(theta);
+
+    *I_d =  I_alpha * cos_theta + I_beta * sin_theta;
+    *I_q = -I_alpha * sin_theta + I_beta * cos_theta;
+}
+
+// Transformada Inversa de Park
+void FOC_Inv_Park_Transform(float Vd, float Vq, float theta, float *Valpha, float *Vbeta) {
+    float cos_theta = cosf(theta);
+    float sin_theta = sinf(theta);
+
+    *Valpha = Vd * cos_theta - Vq * sin_theta;
+    *Vbeta  = Vd * sin_theta + Vq * cos_theta;
+}
+
+// Generación de SVPWM (Modulación Min-Max) y actualización de Timers
+void FOC_SVPWM_Update(float Valpha, float Vbeta) {
+    // Transformada Inversa de Clarke
+    float Va = Valpha;
+    float Vb = -0.5f * Valpha + 0.866025403f * Vbeta;
+    float Vc = -0.5f * Valpha - 0.866025403f * Vbeta;
+
+    // Técnica SVPWM por Inyección de Secuencia Cero (Min-Max)
+    float Vmin = fminf(Va, fminf(Vb, Vc));
+    float Vmax = fmaxf(Va, fmaxf(Vb, Vc));
+    float Vcom = -0.5f * (Vmax + Vmin);
+
+    Va += Vcom;
+    Vb += Vcom;
+    Vc += Vcom;
+
+    // Convertir de ratio (-0.5 a 0.5) a Ticks de PWM (0 a 8500)
+    // El 0.5 representa el 50% del Duty Cycle (Voltaje Cero en línea-línea)
+    uint16_t dutyA = (uint16_t)((Va + 0.5f) * PWM_PERIOD);
+    uint16_t dutyB = (uint16_t)((Vb + 0.5f) * PWM_PERIOD);
+    uint16_t dutyC = (uint16_t)((Vc + 0.5f) * PWM_PERIOD);
+
+    // Escribir en los registros del Timer 1
+    TIM1->CCR1 = dutyA;
+    TIM1->CCR2 = dutyB;
+    TIM1->CCR3 = dutyC;
+}
+
+void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc)
+{
+    if (hadc == &hadc1)
+    {
+        // 1. Lectura y corrección de signo
+        uint32_t raw_Ia = HAL_ADCEx_InjectedGetValue(&hadc1, ADC_INJECTED_RANK_1);
+        uint32_t raw_Ib = HAL_ADCEx_InjectedGetValue(&hadc2, ADC_INJECTED_RANK_1);
+
+        int32_t ADC_Ia = (int32_t)offset_Ia - (int32_t)raw_Ia;
+        int32_t ADC_Ib = (int32_t)offset_Ib - (int32_t)raw_Ib;
+
+        I_a_real = (float)ADC_Ia * 0.0168f;
+        I_b_real = (float)ADC_Ib * 0.0168f;
+
+        // 2. Transformada de Clarke
+        FOC_Clarke_Transform(I_a_real, I_b_real, &I_alpha, &I_beta);
+
+        // 3. Ángulo Eléctrico "Pure 6-Step"
+        // Forzamos SIEMPRE al centro del imán. Esto destruye por completo
+        // cualquier lag de aceleración o bug de reversa.
+        float sector_start = hall_angle_lut[hall_current_state];
+        float raw_theta = sector_start + (SIXTH_TAU / 2.0f);
+
+        theta_e = raw_theta - hall_offset;
+
+        // Normalizar
+        while (theta_e < 0.0f) theta_e += (2.0f * M_PI);
+        while (theta_e >= (2.0f * M_PI)) theta_e -= (2.0f * M_PI);
+
+        // 4. Transformada de Park
+        FOC_Park_Transform(I_alpha, I_beta, theta_e, &I_d, &I_q);
+
+        // Protección de PIs en reposo
+        if (Iq_ref == 0.0f && Id_ref == 0.0f) {
+            PI_Id.integral = 0.0f;
+            PI_Iq.integral = 0.0f;
         }
 
-        // Retraso de estabilización para evitar leer el pin en pleno transitorio (Ringing)
-        for(volatile int i = 0; i < 350; i++) {}
+        // 5. Control PI y modulación...
+        V_d = PI_Update(&PI_Id, Id_ref, I_d);
+        V_q = PI_Update(&PI_Iq, Iq_ref, I_q);
 
-        estado_hall = Leer_Estado_Hall();
-        ultimo_tick = HAL_GetTick();
+        FOC_Inv_Park_Transform(V_d, V_q, theta_e, &V_alpha, &V_beta);
+        FOC_SVPWM_Update(V_alpha, V_beta);
 
-        int8_t paso_dir = 0;
-
-        // Máquina de estados con la asignación de pines corregida (A->PA0, B->PB3, C->PA2)
-        if      (estado_anterior == 1 && estado_hall == 3) paso_dir =  1;
-        else if (estado_anterior == 3 && estado_hall == 2) paso_dir =  1;
-        else if (estado_anterior == 2 && estado_hall == 6) paso_dir =  1;
-        else if (estado_anterior == 6 && estado_hall == 4) paso_dir =  1;
-        else if (estado_anterior == 4 && estado_hall == 5) paso_dir =  1;
-        else if (estado_anterior == 5 && estado_hall == 1) paso_dir =  1;
-
-        else if (estado_anterior == 1 && estado_hall == 5) paso_dir = -1;
-        else if (estado_anterior == 5 && estado_hall == 4) paso_dir = -1;
-        else if (estado_anterior == 4 && estado_hall == 6) paso_dir = -1;
-        else if (estado_anterior == 6 && estado_hall == 2) paso_dir = -1;
-        else if (estado_anterior == 2 && estado_hall == 3) paso_dir = -1;
-        else if (estado_anterior == 3 && estado_hall == 1) paso_dir = -1;
-
-        if (paso_dir != 0) {
-            direccion = paso_dir;
-            posicion_absoluta += direccion;
-            contador_cambios++;
-
-            // Cálculo de RPM usando el delta_t real directo
-            if (delta_t_real > 0) {
-                uint32_t rpm_instantanea = 425000000UL / delta_t_real;
-                rpm = (rpm * 3 + rpm_instantanea) / 4;
-            }
-        }
-
-        estado_anterior = estado_hall;
-
-        Actualizar_Fases_BLDC(estado_hall, pwm_duty);
+        __HAL_ADC_CLEAR_FLAG(&hadc1, ADC_FLAG_JEOC);
+        __HAL_ADC_CLEAR_FLAG(&hadc2, ADC_FLAG_JEOC);
     }
 }
 /* USER CODE END 4 */

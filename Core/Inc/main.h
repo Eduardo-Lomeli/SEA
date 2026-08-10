@@ -59,12 +59,6 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
-#define ENA_Pin GPIO_PIN_15
-#define ENA_GPIO_Port GPIOA
-#define ENB_Pin GPIO_PIN_10
-#define ENB_GPIO_Port GPIOC
-#define ENC_Pin GPIO_PIN_11
-#define ENC_GPIO_Port GPIOC
 
 /* USER CODE BEGIN Private defines */
 
